@@ -1,0 +1,8 @@
+id: mp2gtj45khgrrxyyskqlaa6vac7976ydshuz7gk7n3r0x0h2
+name: flashcards
+license: none
+description: .
+min_zig_version: 0.16.0
+min_zigmod_version: r96
+root_dependencies:
+  - src: git https://github.com/nektro/zig-time

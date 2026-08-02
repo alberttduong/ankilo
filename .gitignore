@@ -2,3 +2,8 @@
 zig-out/
 zig-pkg/
 *.md
+.zigmod
+zigmod.lock
+deps.zig
+files.zig
+*.db
