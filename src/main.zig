@@ -9,6 +9,22 @@ const flashcards = @import("flashcards");
 
 const zigtime = @import("time");
 
+const TEXT = [200:0]u8;
+
+const DueDate = struct {
+    rdate: [200:0]u8, 
+    count: u64
+};
+
+fn stnl_str(s: TEXT) []const u8 {
+    for (0..199) |i| {
+        if (s[i] == 0) {
+            return s[0..i];
+        }
+    }
+    return s[0..];
+}
+
 const Str = struct {
     val: [64]u8 = undefined,
     len: usize = 0,
@@ -61,39 +77,27 @@ const Str = struct {
     }
 };
 
-const Flashcard = struct {
-    front: Str,
-    back: Str,
-    fn printFront(self: *const Flashcard) void {
-        std.debug.print("{s}", .{self.front.str()});
-    }
-    fn printBack(self: *const Flashcard) void {
-        std.debug.print("{s}", .{self.back.str()});
-    }
-    fn println(self: *const Flashcard) void {
-        std.debug.print("{s} | {s}\n", .{self.front.str(), self.back.str()});
-    }
-};
-
 const FlashcardSet = struct {
-    topic: Str,
-    cards: ArrayList(Flashcard)
+    heading: Str = Str{},
+    topic: Str = Str{},
+    cards: ArrayList(Flashcard) = .empty,
+
+    fn println(self: *const FlashcardSet) void {
+        std.debug.print("Set: '{s}' '{s}' {d} cards\n", .{
+            self.heading.str(),
+            self.topic.str(),
+            self.cards.items.len
+        });
+    }
+    
+    fn hasHeading(self: FlashcardSet, s: Str) bool {
+        return self.heading.eq(s);
+    }
+
+    fn hasTopic(self: FlashcardSet, s: Str) bool {
+        return self.topic.eq(s);
+    }
 };
-
-fn addCard(alloc: std.mem.Allocator, sets: *ArrayList(FlashcardSet), topic: Str, card: Flashcard) !void {
-    var set_i: usize = sets.items.len;
-    for (0..sets.items.len) |i| {
-        if (sets.items[i].topic.eq(topic))  {
-            set_i = i;
-            break;
-        }
-    }
-    if (set_i == sets.items.len) {
-        try sets.append(alloc, FlashcardSet{.topic=topic, .cards=.empty});
-    }
-
-    try sets.items[set_i].cards.append(alloc, card);
-}
 
 fn read_input(reader: *std.Io.Reader, expected: []const u8) error{ReadFailed}!u8 {
     var input: [2]u8 = undefined;
@@ -191,24 +195,34 @@ const SM2Card = struct {
     front: []const u8,
     back: []const u8,
 
-    fn printFront(self: *const Flashcard) void {
-        std.debug.print("{s}", .{self.front});
-    }
-    fn printBack(self: *const Flashcard) void {
-        std.debug.print("{s}", .{self.back});
+    fn println(self: *const SM2Card) void {
+        std.debug.print("{s}:{s}\n", .{self.front, self.back});
     }
 };
 
-fn SM2Cards_to_flashcards(alloc: std.mem.Allocator, cards: []SM2Card) !ArrayList(Flashcard) {
-    var res: ArrayList(Flashcard) = .empty;
-    for (cards) |c| {
-        try res.append(alloc, .{
-            .front=Str.fromBuf(c.front), 
-            .back=Str.fromBuf(c.back)
-        });
+const Flashcard = struct {
+    front: Str,
+    back: Str,
+    id: u64 = 0,
+
+    fn fromSM2(c: SM2Card) Flashcard {
+        return Flashcard{
+            .front=Str.fromBuf(c.front),
+            .back=Str.fromBuf(c.back),
+            .id=c.id,
+        };
     }
-    return res;
-}
+    fn printFront(self: *const Flashcard) void {
+        std.debug.print("{s}", .{self.front.str()});
+    }
+    fn printBack(self: *const Flashcard) void {
+        std.debug.print("{s}", .{self.back.str()});
+    }
+    fn println(self: *const Flashcard) void {
+        std.debug.print("{s} | {s}\n", .{self.front.str(), self.back.str()});
+    }
+};
+
 
 fn isostring_to_datetime(iso_str: [200:0]u8) !zigtime.DateTime {
     const years = try std.fmt.parseInt(u16, iso_str[0..4], 10);
@@ -224,22 +238,79 @@ fn isostring_to_datetime(iso_str: [200:0]u8) !zigtime.DateTime {
     return zigtime.DateTime.init(years, months-1, days-1, hours, minutes, secs, 0);
 }
 
-fn getCardsDue(io: Io, db: *sqlite.Db, arena: std.mem.Allocator) ![]SM2Card {
-    var diags = sqlite.Diagnostics{};
-    const q =
-        \\SELECT id, file_name, heading, topic, front, back FROM flashcards
-        \\WHERE review_date < ? 
-    ;
-    var s = db.prepareWithDiags(q, .{ .diags = &diags }) catch |err| {
-        return debug_stmt(err, diags);
-    };
-    defer s.deinit();
+const FCApp = struct {
+    io: Io,
+    db: *sqlite.Db,
+    arena: std.mem.Allocator,
+    diags: sqlite.Diagnostics = sqlite.Diagnostics{},
+    cardsets: ArrayList(FlashcardSet) = .empty,
 
-    const time = std.Io.Timestamp.now(io, std.Io.Clock.real);
-    return try s.all(SM2Card, arena, .{}, .{
-        zigtime.DateTime.initUnix(@intCast(time.toSeconds())).toISOString()
-    });
-}
+    fn getCardsDue(self: *FCApp) ![]SM2Card {
+        const q =
+            \\SELECT id, file_name, heading, topic, front, back FROM flashcards
+            \\WHERE review_date <= date('now')
+        ;
+        var s = self.db.prepareWithDiags(q, .{ .diags = &self.diags }) catch |err| {
+            return debug_stmt(err, self.diags);
+        };
+        defer s.deinit();
+
+        return try s.all(SM2Card, self.arena, .{}, .{});
+    }
+
+    fn getCardsDueAndLater(self: *FCApp) ![]DueDate {
+        const q = 
+            \\SELECT review_date as rdate, COUNT(*) as count 
+            \\FROM flashcards WHERE date(rdate) >= date('now')
+            \\GROUP BY date(rdate)
+            \\ORDER BY date(rdate) ASC
+            \\LIMIT 5
+        ; 
+        var s = self.db.prepareWithDiags(q, .{ .diags = &self.diags }) catch |err| {
+            return debug_stmt(err, self.diags);
+        };
+        defer s.deinit();
+
+        return try s.all(DueDate, self.arena, .{}, .{});
+    }
+
+    const SetSearch = struct {
+        heading: ?Str = null,
+        topic: ?Str = null,
+    };
+
+    fn findSetI(self: *FCApp, search: SetSearch) !usize {
+        for (0..self.cardsets.items.len) |i| {
+            const c = self.cardsets.items[i];
+            if (search.heading) |h| {
+                if (!c.heading.eq(h)) continue;
+            }
+            if (search.topic) |t| {
+                if (!c.topic.eq(t)) continue;
+            }
+
+            return i;
+        }
+
+        try self.cardsets.append(self.arena, 
+            FlashcardSet{
+                .heading=search.heading orelse Str{},
+                .topic=search.topic orelse Str{},
+            }
+        );
+        return self.cardsets.items.len-1;
+    }
+    
+    fn findSet(self: *FCApp, search: SetSearch) !*FlashcardSet {
+        const i = try self.findSetI(search);
+        return &self.cardsets.items[i];
+    }
+
+    fn addCardTo(self: *FCApp, search: SetSearch, card: Flashcard) !void {
+        var set = try self.findSet(search);
+        try set.cards.append(self.arena, card);
+    }
+};
 
 pub fn main(init: std.process.Init) !void {
     const arena: std.mem.Allocator = init.arena.allocator();
@@ -249,10 +320,9 @@ pub fn main(init: std.process.Init) !void {
     var stdout_file_writer: Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
     var o = stdout{.writer=&stdout_file_writer.interface};
 
-    //var errfile = try std.Io.Dir.cwd().createFile(io, "stderr.log", .{});
-    //defer errfile.close(io);
-    //const posix = std.c;
-    //_ = posix.dup2(errfile.handle, posix.STDERR_FILENO);
+    var input: [2]u8 = undefined;
+    var stdin = std.Io.File.stdin().reader(io, &input);
+    var stdin_reader = &stdin.interface;
 
     var app = yazap.App.init(arena, "fc", "flashcard cli");
     defer app.deinit();
@@ -264,6 +334,8 @@ pub fn main(init: std.process.Init) !void {
             .create = true,
         },
     });
+
+    var fc_app= FCApp{.io=io, .db=&db, .arena=arena};
 
     //try db.exec("DROP TABLE IF EXISTS flashcards", .{}, .{});
 
@@ -330,12 +402,16 @@ pub fn main(init: std.process.Init) !void {
 
     var cli = app.rootCommand();
 
-    try cli.addArg(yazap.Arg.booleanOption("version", 'v', "show version"));
-    try cli.addArg(yazap.Arg.booleanOption("list", 'l', "list cards due this week"));
-    try cli.addArg(yazap.Arg.singleValueOption("upload", 'u', "upload flashcards to db"));
-    try cli.addArg(yazap.Arg.singleValueOption("study", 's', "name of file to study"));
-    try cli.addArg(yazap.Arg.singleValueOption("heading", 'h', "name of heading to study (# header1)"));
-    try cli.addArg(yazap.Arg.singleValueOption("topic", 't', "name of topic to study (## header2)"));
+    try cli.addArgs(&[_]yazap.Arg{
+        yazap.Arg.booleanOption("version", 'v', "show version"),
+        yazap.Arg.booleanOption("list", 'l', "list cards due this week"),
+        yazap.Arg.singleValueOption("upload", 'u', "upload flashcards to db"),
+        yazap.Arg.singleValueOption("study", 's', "name of file to study"),
+        yazap.Arg.singleValueOption("heading", 'T', "name of heading to study (# header1)"),
+        yazap.Arg.singleValueOption("topic", 't', "name of topic to study (## header2)"),
+        yazap.Arg.booleanOption("reverse", 'r', "reverse the card fronts and backs"),
+        yazap.Arg.booleanOption("preview", 'p', "preview cards"),
+    });
 
     const matches = try app.parseProcess(io, init.minimal.args);
 
@@ -345,12 +421,15 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (matches.containsArg("list")) {
-        const cards = try getCardsDue(io, &db, arena);
-        for (cards) |_| {
-            //try o.print("{s}\n", .{r.front});
+        const cards = try fc_app.getCardsDueAndLater();
+        //try o.print("You have {d} cards to review today\n", .{cards.len});
+        for (cards) |c| {
+            try o.print("{d} cards due {s}\n", .{
+                c.count, 
+                c.rdate[5..10]
+            });
         }
 
-        try o.print("You have {d} cards to review today\n", .{cards.len});
         return;
     }
 
@@ -363,8 +442,7 @@ pub fn main(init: std.process.Init) !void {
         orelse matches.getSingleValue("study") 
         orelse "";
 
-    var cards: ArrayList(SM2Card) = .empty;
-    const flashcard_sets: ArrayList(FlashcardSet) = .empty;
+    var cards: ArrayList(Flashcard) = .empty;
 
     const buf_size = 64;
     var front: Str = Str{};
@@ -376,10 +454,17 @@ pub fn main(init: std.process.Init) !void {
     var topics: [2]Str = .{Str{}, Str{}};
     var num_topics: u8 = 0; // topics the card is in 0..n
 
+    const UploadInfo = struct {
+        skips: u64 = 0,
+        updates: u64 = 0,
+        inserts: u64 = 0,
+    };
+    _ = UploadInfo{}; //todo
+
     // either...
     // -u Uploading cards to database
-    // -f Reading cards from file to study
-    if (matches.containsArg("upload") or matches.containsArg("file")) {
+    // -s Reading cards from file to study
+    if (matches.containsArg("upload") or matches.containsArg("study")) {
         const cwd = std.Io.Dir.cwd();
         var file = try cwd.openFile(io, file_name, .{ .mode = .read_only });
         defer file.close(io);
@@ -411,32 +496,41 @@ pub fn main(init: std.process.Init) !void {
                     if (front.len > 0) {
                         var back: Str = Str{};
                         back.init(cur_line, cur_len);
-                        //const f = Flashcard{.front=front, .back=back};
-                        const f = SM2Card{
-                            .front=front.str(), 
-                            .back=back.str(),
+                        const f = Flashcard{
+                            .front=front, 
+                            .back=back,
                         };
-                        try cards.append(arena, f);
-                        
-                        for (0..num_topics) |_| {
-                            //try addCard(arena, &flashcard_sets, topics[t], f);
+
+                        try fc_app.addCardTo(.{}, f);
+
+                        if (num_topics > 1) {
+                            try fc_app.addCardTo(.{
+                                .heading=topics[0],
+                                .topic=topics[1]
+                            }, f);
+                        } else if (num_topics > 0) {
+                            try fc_app.addCardTo(.{
+                                .heading=topics[0],
+                            }, f);
                         }
 
-                        insert_stmt.reset();
-                        insert_stmt.exec(.{}, .{
-                            .file_name=file_name,
-                            .heading=if (num_topics > 0) topics[0].str() else "",
-                            .topic=if (num_topics > 1) topics[1].str() else "",
-                            .front=front.str(),
-                            .back=back.str(),
-                        }) catch |err| {
-                            if (diags.err) |e| {
-                                if (e.code != 2067) {
-                                    return debug_stmt(err, diags);
+                        if (matches.containsArg("upload")) {
+                            insert_stmt.reset();
+                            insert_stmt.exec(.{}, .{
+                                .file_name=file_name,
+                                .heading=if (num_topics > 0) topics[0].str() else "",
+                                .topic=if (num_topics > 1) topics[1].str() else "",
+                                .front=front.str(),
+                                .back=back.str(),
+                            }) catch |err| {
+                                if (diags.err) |e| {
+                                    if (e.code != 2067) {
+                                        return debug_stmt(err, diags);
+                                    }
                                 }
-                            }
-                            
-                        };
+                                
+                            };
+                        }
 
                         front = Str{};
                     }
@@ -471,53 +565,68 @@ pub fn main(init: std.process.Init) !void {
     if (sm2mode) {
         try o.print("Studying with sm-2\n", .{});
 
-        const res = try getCardsDue(io, &db, arena);
-        for (res) |r| {
-            try o.print("{s}\n", .{r.front});
-        }
+        const res = try fc_app.getCardsDue();
 
-        try cards.appendSlice(arena, res[0..]);
+        var fcards: ArrayList(Flashcard) = .empty;
+        for (res) |c| {
+            try fcards.append(arena, Flashcard.fromSM2(c));
+        }
+        cards = fcards;
     }
 
-    std.debug.print("{d} cards\n", .{cards.items.len});
-
-    var input: [2]u8 = undefined;
-    var stdin = std.Io.File.stdin().reader(io, &input);
-    var stdin_reader = &stdin.interface;
-
     if (matches.getSingleValue("topic")) |t| {
-        var found = false;
-        for (flashcard_sets.items) |set| {
-            if (set.topic.eqArr(t)) {
-                cards = set.cards;
-                found = true;
-                break;
-            }
-        }
+        const s = try fc_app.findSet(.{.topic=Str.fromBuf(t)});
+        cards = s.cards;
+    } else if (matches.getSingleValue("heading")) |h| {
+        const s = try fc_app.findSet(.{.heading=Str.fromBuf(h)});
+        cards = s.cards;
+    } else if (fc_app.cardsets.items.len > 0) {
+        cards = fc_app.cardsets.items[0].cards;
+    }
 
-        if (!found) {
-            std.debug.print("topic \"{s}\" not found in file\n", .{t});
-            return;
-        }
+    for (fc_app.cardsets.items) |s| {
+        s.println();
+    }
+
+    std.debug.print("Studying {d} cards", .{ cards.items.len });
+    if (matches.getSingleValue("topic")) |t| {
+        std.debug.print(" from topic {s}\n", .{ t });
+    } else if (matches.getSingleValue("heading")) |h| {
+        std.debug.print(" from heading {s}\n", .{ h });
+    } else {
+        std.debug.print("\n", .{ });
     }
 
     var random_source : std.Random.IoSource = .{ .io = io };
     const random = random_source.interface();
 
+    if (matches.containsArg("preview")) {
+        for (cards.items) |c| {
+            try o.print("{s} | {s}\n", .{c.front.str(), c.back.str()});
+        }
+        return;
+    }
+
     while (true) {
-        random.shuffle(SM2Card, cards.items);
+        random.shuffle(Flashcard, cards.items);
         var cards_reviewed: u8 = 0;
         var passed: u8 = 0;
-        var cards_failed: ArrayList(SM2Card) = .empty;
+        var cards_failed: ArrayList(Flashcard) = .empty;
 
         while (cards_reviewed < cards.items.len) {
             const card = cards.items[cards_reviewed];
             cards_reviewed += 1;
 
-            std.debug.print("{s}: ", .{card.front});
+            const front_txt, const back_txt = 
+                if (matches.containsArg("reverse")) 
+                    .{card.back, card.front}
+                else
+                    .{card.front, card.back}; 
+
+            std.debug.print("{s}: ", .{front_txt.str()});
             _ = try stdin_reader.readSliceShort(&input);
 
-            std.debug.print("{s}: ", .{card.back});
+            std.debug.print("{s}: ", .{back_txt.str()});
 
             const inp = try read_input(stdin_reader, &[_]u8{'0','1','2','3','4','5'});
 
@@ -540,7 +649,7 @@ pub fn main(init: std.process.Init) !void {
                 const row = try search_stmt.oneAlloc(SM2_Params, arena, .{}, .{.id=card.id});
                 if (row) |p| {
                     const r = calc_sm2(inp-'0', p.repetitions, p.previous_interval, p.previous_ease);
-                    std.debug.print("{any}\n", .{r});
+                    //std.debug.print("{any}\n", .{r}); todo
 
                     var dt = try isostring_to_datetime(p.review_date);
                     dt = dt.addDays(r.interval);
@@ -557,6 +666,10 @@ pub fn main(init: std.process.Init) !void {
             }
         }
         std.debug.print("Passed {d}, failed {d}\n", .{passed, cards_reviewed-passed});
+        if (sm2mode or cards_reviewed-passed == 0) {
+            break;
+        }
+
         std.debug.print("Study cards failed? ", .{});
         if (try read_input(stdin_reader, &[_]u8{'y', 'n'}) == 'y') {
             cards = cards_failed;  
