@@ -7,3 +7,4 @@ zigmod.lock
 deps.zig
 files.zig
 *.db
+*.log
