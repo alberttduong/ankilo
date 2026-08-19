@@ -2,7 +2,8 @@ const std = @import("std");
 const yazap = @import("yazap");
 const sqlite = @import("sqlite");
 const zigtime = @import("time");
-const flashcards = @import("flashcards");
+const ankilo = @import("ankilo");
+const DEV_MODE = @import("build_options").devmode;
 
 const Io = std.Io;
 const ArrayList = std.ArrayList;
@@ -18,6 +19,14 @@ const EditErr = error{
     ParseColumn,
     LastColumnLength,
     CardNotFound,
+};
+
+const ConfigErr = error{
+    CantFindUsername,
+    CantOpenConfig,
+    ParseLine,
+    UnexpectedField,
+    ValueError,
 };
 
 fn strip(buf: []const u8) []const u8 {
@@ -208,18 +217,22 @@ const Flashcard = struct {
     }
 };
 
-fn isostring_to_datetime(iso_str: TEXT) !zigtime.DateTime {
-    const years = try std.fmt.parseInt(u16, iso_str[0..4], 10);
-    const months = try std.fmt.parseInt(u16, iso_str[5..7], 10);
-    const days = try std.fmt.parseInt(u16, iso_str[8..10], 10);
-    if (iso_str[10] == 0) {
-        return zigtime.DateTime.init(years, months-1, days-1, 0, 0, 0, 0);
+fn homepath(arena: std.mem.Allocator, subpath: []const u8) ![:0]const u8 {
+    const pwd = std.c.getpwuid(std.os.linux.getuid()) orelse { return ConfigErr.CantFindUsername; };
+    const username = pwd.name orelse { return ConfigErr.CantFindUsername; };
+
+    //var path_buf: [64:0]u8 = undefined;
+    return try std.fmt.allocPrintSentinel(arena, "/home/{s}/{s}", .{username, subpath}, 0);
+}
+
+fn openAnkiloDir(io: Io, arena: std.mem.Allocator, dir_name: []const u8) !std.Io.Dir {
+    if (DEV_MODE) {
+        return std.Io.Dir.cwd();
     }
 
-    const hours = try std.fmt.parseInt(u16, iso_str[11..13], 10);
-    const minutes = try std.fmt.parseInt(u16, iso_str[14..16], 10);
-    const secs = try std.fmt.parseInt(u16, iso_str[17..19], 10);
-    return zigtime.DateTime.init(years, months-1, days-1, hours, minutes, secs, 0);
+    const path = try homepath(arena, dir_name);
+    var dir = try std.Io.Dir.openDirAbsolute(io, path, .{});
+    return try dir.createDirPathOpen(io, "ankilo", .{});
 }
 
 const FCApp = struct {
@@ -230,24 +243,158 @@ const FCApp = struct {
     cardsets: ArrayList(FlashcardSet) = .empty,
     stdin_reader: *Io.Reader,
     o: FileLogger,
+    // config
+    new_cards_per_day: u64 = 0,
+
+    fn readConfig(self: *FCApp) !void {
+        const dir = try openAnkiloDir(self.io, self.arena, ".config");
+
+        var file = dir.createFile(self.io, "ankilo.conf", .{.read=true, .truncate=false}) catch return ConfigErr.CantOpenConfig;
+
+        defer file.close(self.io);
+
+        var buf: [512]u8 = undefined;
+        var file_reader = file.reader(self.io, &buf);
+        var reader = &file_reader.interface;
+
+        while (true) {
+            const line = reader.takeSentinel('\n') catch |err| {
+                if (err == error.EndOfStream) {
+                    break;
+                }
+                return err;
+            };
+
+            var line_reader = Io.Reader.fixed(line); 
+            const field = line_reader.takeSentinel('=') catch return ConfigErr.ParseLine;
+
+            var b: [64]u8 = undefined;
+            const b_read = line_reader.readSliceShort(&b) catch return ConfigErr.ParseLine;
+            const val = b[0..b_read];
+
+            if (std.mem.eql(u8, field, "new_cards_per_day")) {
+                self.new_cards_per_day = std.fmt.parseInt(u64, val, 10) catch return ConfigErr.ValueError;
+            } else {
+                return ConfigErr.UnexpectedField;
+            }
+        }
+    }
+
+    fn numNewCards(self: *FCApp) !usize {
+        const q = "SELECT COUNT(*) FROM flashcards WHERE review_date IS NULL";
+        var s = self.db.prepareWithDiags(q, .{ .diags = &self.diags }) catch |err| {
+            return debug_stmt(err, self.diags);
+        };
+        defer s.deinit();
+        return try s.oneAlloc(usize, self.arena, .{}, .{}) orelse 0;
+    }
+
+    fn doneReviewingNewCard(self: *FCApp, review_date: ?TEXT) !void {
+        if (review_date != null) {
+            return;
+        }
+        const q = 
+            \\UPDATE user_info
+            \\SET new_cards_left_today = new_cards_left_today - 1
+            \\WHERE new_cards_left_today > 0
+            ;
+        var s = self.db.prepareWithDiags(q, .{ .diags = &self.diags }) catch |err| {
+            return debug_stmt(err, self.diags);
+        };
+        defer s.deinit();
+        try s.exec(.{}, .{});
+    }
+
+    fn numReviewCards(self: *FCApp) !usize {
+        const q = "SELECT COUNT(*) FROM flashcards WHERE review_date IS NOT NULL";
+        var s = self.db.prepareWithDiags(q, .{ .diags = &self.diags }) catch |err| {
+            return debug_stmt(err, self.diags);
+        };
+        defer s.deinit();
+        return try s.oneAlloc(usize, self.arena, .{}, .{}) orelse 0;
+    }
+
+    fn setupUserInfoDB(self: *FCApp) !void {
+        const createq = 
+            \\CREATE TABLE IF NOT EXISTS user_info(
+            \\id integer PRIMARY KEY,
+            \\last_autom_added_cards TEXT DEFAULT (date('now', 'localtime')),
+            \\new_cards_left_today integer DEFAULT 0
+            \\)
+        ;
+        var creates = self.db.prepareWithDiags(createq, .{ .diags = &self.diags }) catch |err| {
+            return debug_stmt(err, self.diags);
+        };
+        defer creates.deinit();
+        try creates.exec(.{}, .{});
+
+
+        const insertq = "INSERT OR IGNORE INTO user_info (id) VALUES (1)";
+        var inserts = self.db.prepareWithDiags(insertq, .{ .diags = &self.diags }) catch |err| {
+            return debug_stmt(err, self.diags);
+        };
+        defer inserts.deinit();
+        try inserts.exec(.{}, .{});
+    }
+
+    fn numNewCardsDueToday(self: *FCApp) !u64 {
+        if (self.new_cards_per_day == 0) {
+            return 0;
+        }
+        const sq = 
+            \\SELECT new_cards_left_today FROM user_info
+            \\WHERE last_autom_added_cards == date('now', 'localtime')
+            ;
+        var ss = self.db.prepareWithDiags(sq, .{ .diags = &self.diags }) catch |err| {
+            return debug_stmt(err, self.diags);
+        };
+        defer ss.deinit();
+        const row = try ss.oneAlloc(u64, self.arena, .{}, .{});
+        if (row) |num| {
+            return num; 
+        }
+
+        const uq = 
+            \\UPDATE user_info SET 
+            \\  last_autom_added_cards = date('now', 'localtime'),
+            \\  new_cards_left_today = ?
+            \\WHERE last_autom_added_cards < date('now', 'localtime')
+            ;
+        var uqs = self.db.prepareWithDiags(uq, .{ .diags = &self.diags }) catch |err| {
+            return debug_stmt(err, self.diags);
+        };
+        defer uqs.deinit();
+        try uqs.exec(.{}, .{self.new_cards_per_day});
+
+        return self.new_cards_per_day;
+    }
 
     fn getCardsDue(self: *FCApp) ![]SM2Card {
         const q =
             \\SELECT id, file_name, heading, topic, front, back FROM flashcards
             \\WHERE review_date <= date('now', 'localtime')
+            \\UNION
+            \\SELECT * FROM (
+            \\ SELECT id, file_name, heading, topic, front, back FROM flashcards
+            \\ WHERE review_date IS NULL
+            \\ LIMIT ?
+            \\)
         ;
         var s = self.db.prepareWithDiags(q, .{ .diags = &self.diags }) catch |err| {
             return debug_stmt(err, self.diags);
         };
         defer s.deinit();
 
-        return try s.all(SM2Card, self.arena, .{}, .{});
+        return try s.all(SM2Card, self.arena, .{}, .{
+            try self.numNewCardsDueToday()
+        });
     }
 
     fn getCardsDueAndLater(self: *FCApp) ![]DueDate {
         const q = 
             \\SELECT review_date as rdate, COUNT(*) as count 
             \\FROM flashcards
+            \\WHERE rdate IS NOT NULL
             \\GROUP BY date(rdate)
             \\ORDER BY date(rdate) ASC
             //LIMIT 20
@@ -325,10 +472,10 @@ const FCApp = struct {
 
         const cards = try s.all(SM2Card, self.arena, .{}, .{});
 
-        try self.o.print("columns: [- or x or /] id front back heading topic\n", .{});
-        try self.o.print("replace first character (-) with (x) to delete\n", .{});
-        try self.o.print("replace first character (-) with (/) to edit\n", .{});
-        try self.o.print("unmodified cards can be removed from the file (optional)\n", .{});
+        try self.o.print("- columns: [- or x or /] id front back heading topic\n", .{});
+        try self.o.print("- replace first character (-) with (x) to delete\n", .{});
+        try self.o.print("- replace first character (-) with (/) to edit\n", .{});
+        try self.o.print("- unmodified cards can be removed from the file (optional)\n", .{});
         for (cards) |c| {
             try self.o.print("- {d} - {s} - {s} - {s} - {s}\n", .{
                 c.id, c.front, c.back, c.heading, c.topic
@@ -347,7 +494,7 @@ const FCApp = struct {
         switch (action_bytes[0]) {
             '/' => {},
             'x' => {},
-            '-' => { return undefined; },
+            '-' => { return null; },
             else => {
                 return EditErr.ParseLine;
             }
@@ -503,12 +650,6 @@ pub fn main(init: std.process.Init) !void {
     var stdout_file_writer: Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
     var o = FileLogger{.writer=&stdout_file_writer.interface};
 
-    var sql_log_file = try Io.Dir.cwd().createFile(io, "error.log", .{});
-    defer sql_log_file.close(io);
-    var sql_buf: [1024]u8 = undefined;
-    var sql_writer: Io.File.Writer = .init(sql_log_file, io, &sql_buf);
-    sql_logger = FileLogger{.writer=&sql_writer.interface};
-
     var input: [2]u8 = undefined;
     var stdin = Io.File.stdin().reader(io, &input);
     const stdin_reader = &stdin.interface;
@@ -516,19 +657,31 @@ pub fn main(init: std.process.Init) !void {
     var app = yazap.App.init(arena, "ankilo", "spaced repetition flashcard cli");
     defer app.deinit();
 
+    const local_share_dir = try openAnkiloDir(io, arena, ".local/share");
+
+    const db_file_name = if (DEV_MODE) "db.db"
+        else try homepath(arena, ".local/share/ankilo/db.db");
+
     var db = try sqlite.Db.init(.{
-        .mode = sqlite.Db.Mode{ .File = "./db.db" },
+        .mode = sqlite.Db.Mode{ .File = db_file_name},
         .open_flags = .{
             .write = true,
             .create = true,
         },
     });
 
+    var sql_log_file = try local_share_dir.createFile(io, "error.log", .{});
+    defer sql_log_file.close(io);
+    var sql_buf: [1024]u8 = undefined;
+    var sql_writer: Io.File.Writer = .init(sql_log_file, io, &sql_buf);
+    sql_logger = FileLogger{.writer=&sql_writer.interface};
+
     var fc_app= FCApp{
         .io=io, .db=&db, .arena=arena,
         .stdin_reader=stdin_reader,
         .o=o,
     };
+    try fc_app.readConfig();
 
     const create_table_q = 
         \\CREATE TABLE IF NOT EXISTS flashcards(
@@ -545,19 +698,18 @@ pub fn main(init: std.process.Init) !void {
         \\CONSTRAINT unique_card_per_topic UNIQUE (topic, front)
         \\)
     ;
-
     var diags = sqlite.Diagnostics{};
     var stmt = db.prepareWithDiags(create_table_q, .{ .diags = &diags }) catch |err| {
         return debug_stmt(err, diags);
     };
     defer stmt.deinit();
-
     try stmt.exec(.{}, .{});
 
+    try fc_app.setupUserInfoDB();
 
     const insert_query =
-        \\INSERT INTO flashcards(file_name, heading, topic, front, back)
-        \\VALUES(?, ?, ?, ?, ?)
+        \\INSERT INTO flashcards(file_name, heading, topic, front, back, review_date)
+        \\VALUES(?, ?, ?, ?, ?, ?)
     ;
     var insert_stmt= db.prepareWithDiags(insert_query, .{ .diags = &diags }) catch |err| {
         return debug_stmt(err, diags);
@@ -569,7 +721,7 @@ pub fn main(init: std.process.Init) !void {
         previous_interval: u64,
         repetitions: u64,
         previous_ease: f64,
-        review_date: TEXT,
+        review_date: ?TEXT,
     };
     const update_query =
         \\UPDATE flashcards
@@ -595,14 +747,15 @@ pub fn main(init: std.process.Init) !void {
 
     try cli.addArgs(&[_]yazap.Arg{
         yazap.Arg.booleanOption("version", 'v', "show version"),
-        yazap.Arg.booleanOption("list", 'l', "list cards due this week"),
-        yazap.Arg.singleValueOption("upload", 'u', "upload flashcards to db"),
-        yazap.Arg.singleValueOption("study", 's', "name of file to study"),
-        yazap.Arg.singleValueOption("heading", 'T', "name of heading to study (# header1)"),
-        yazap.Arg.singleValueOption("topic", 't', "name of topic to study (## header2)"),
-        yazap.Arg.booleanOption("reverse", 'r', "reverse the card fronts and backs"),
-        yazap.Arg.booleanOption("preview", 'p', "preview cards"),
-        yazap.Arg.booleanOption("edit", 'e', "edit SM2 cards"),
+        yazap.Arg.booleanOption("list", 'l', "list cards scheduled to review"),
+        yazap.Arg.singleValueOption("upload", 'u', "upload flashcards to SM-2"),
+        yazap.Arg.singleValueOption("study", 's', "study the flashcards in a file without uploading"),
+        yazap.Arg.singleValueOption("heading", null, "filter cards to study by heading"),
+        yazap.Arg.singleValueOption("topic", null, "filter cards to study by topic"),
+        yazap.Arg.booleanOption("reverse", 'r', "reverse card fronts and backs"),
+        yazap.Arg.booleanOption("preview", null, "preview all cards to study"),
+        yazap.Arg.booleanOption("edit", null, "print SM-2 editfile to stdout"),
+        yazap.Arg.singleValueOption("upload-edit", null, "upload editfile to update SM2 cards"),
     });
 
     const matches = try app.parseProcess(io, init.minimal.args);
@@ -613,8 +766,18 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (matches.containsArg("list")) {
+        if (fc_app.new_cards_per_day > 0) {
+            try o.print("You have {d} new cards due today\n", .{
+                try fc_app.numNewCardsDueToday()
+            });
+            try o.print("{d} new cards remaining ({d}/day) to add to {d} cards in review\n", .{
+                try fc_app.numNewCards(), 
+                fc_app.new_cards_per_day,
+                try fc_app.numReviewCards()
+            });
+            try o.print("-- Cards to review (not including new ones):\n", .{});
+        }
         const cards = try fc_app.getCardsDueAndLater();
-        //try o.print("You have {d} cards to review today\n", .{cards.len});
         for (cards) |c| {
             try o.print("{d} cards due {s}\n", .{
                 c.count, 
@@ -625,14 +788,13 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    if (matches.containsArg("upload") and matches.containsArg("study")) {
-        try o.print("upload and study are mutually exclusive options\n", .{});
+    if (matches.containsArg("edit")) {
+        try fc_app.make_edit_file();
         return;
     }
 
-    if (matches.containsArg("edit")) {
-        //try fc_app.make_edit_file();
-        const edits = try fc_app.parse_edit_file("editfile");
+    if (matches.getSingleValue("upload-edit")) |filename| {
+        const edits = try fc_app.parse_edit_file(filename);
         try fc_app.review_edits(edits);
         try o.print("Enter y to continue: ", .{});
 
@@ -642,6 +804,11 @@ pub fn main(init: std.process.Init) !void {
         }
 
         try fc_app.db_update_edits(edits);
+        return;
+    }
+
+    if (matches.containsArg("upload") and matches.containsArg("study")) {
+        try o.print("upload and study are mutually exclusive options\n", .{});
         return;
     }
 
@@ -722,19 +889,24 @@ pub fn main(init: std.process.Init) !void {
                             }, f);
                         }
 
+                        const topic = if (num_topics > 1) topics[1].str() else "";
                         if (matches.containsArg("upload")) {
                             upload_info.inserts += 1;
                             insert_stmt.reset();
                             insert_stmt.exec(.{}, .{
                                 .file_name=file_name,
                                 .heading=if (num_topics > 0) topics[0].str() else "",
-                                .topic=if (num_topics > 1) topics[1].str() else "",
+                                .topic=topic,
                                 .front=front.str(),
                                 .back=back.str(),
+                                .review_date=null,
                             }) catch |err| {
                                 upload_info.inserts -= 1;
                                 switch (err) {
-                                    error.SQLiteConstraint => upload_info.skips += 1,
+                                    error.SQLiteConstraint => {
+                                        try o.print("- didn't add duplicate card: {s} - {s} (front/topic)\n", .{front.str(), topic});
+                                        upload_info.skips += 1;
+                                    },
                                     else => {
                                         upload_info.fails += 1;
                                         return debug_stmt(err, diags);
@@ -765,18 +937,28 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     if (matches.containsArg("upload")) {
-        try o.print("Inserted {d}, Skipped {d} duplicate ..\n", .{
+        try o.print("Finished uploading cards\n", .{});
+        try o.print("Inserted {d}, Skipped {d} duplicates\n", .{
             upload_info.inserts,
             upload_info.skips,
         });
-        try o.print("finished uploading cards\n", .{});
         return;
     }
 
     // study a file
     // or sm2
+    // or preview
 
-    const sm2mode = !matches.containsArg("study");
+    try o.print(
+        \\-- Review Instructions:
+        \\Enter 'j' to reveal the back of the card or 'q' to quit.
+        \\After revealing, enter your score from 0-5.
+        \\0-2 if you got it wrong and 3-5 if you got it right.
+        \\
+        \\
+    , .{});
+
+    var sm2mode = !matches.containsArg("study");
     if (sm2mode) {
         try o.print("Studying with sm-2\n", .{});
 
@@ -869,6 +1051,7 @@ pub fn main(init: std.process.Init) !void {
                     dt = dt.addDays(r.interval);
 
                     //try o.print("{s}-{s}\n", .{ dt.toISOString()[5..7], dt.toISOString()[8..10]});
+                    try fc_app.doneReviewingNewCard(p.review_date);
                     
                     update_stmt.reset();
                     try update_stmt.exec(.{}, .{
@@ -882,13 +1065,14 @@ pub fn main(init: std.process.Init) !void {
             }
         }
         try o.print("Passed {d}, failed {d}\n", .{passed, cards_reviewed-passed});
-        if (sm2mode or cards_reviewed-passed == 0) {
+        if (cards_reviewed-passed == 0) {
             break;
         }
 
         try o.print("Study cards failed? ", .{});
         if (try fc_app.read_input(&[_]u8{'y', 'n'}) == 'y') {
             cards = cards_failed;  
+            sm2mode = false;
         } else {
             break;
         }

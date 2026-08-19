@@ -1,10 +1,11 @@
 .zig-cache/
 zig-out/
 zig-pkg/
-*.md
+todo.md
 .zigmod
 zigmod.lock
 deps.zig
 files.zig
 *.db
 *.log
+*.conf
